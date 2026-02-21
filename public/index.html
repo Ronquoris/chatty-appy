@@ -23,8 +23,8 @@
       <input id="auth-username" placeholder="Username">
       <input id="auth-password" type="password" placeholder="Password">
       <div style="margin-top: 10px; display: flex; gap: 10px; justify-content: center;">
-        <button onclick="login()">Login</button>
-        <button onclick="register()">Register</button>
+        <button id="login-btn">Login</button>
+        <button id="register-btn">Register</button>
       </div>
       <div id="auth-error" style="color: #ff4d4d; margin-top: 10px; min-height: 20px;"></div>
 
@@ -47,16 +47,15 @@
 
     <div id="chatbox">
       <div id="chat-header">
-        <img src="chatapp_logo.png" alt="Chatty Appy" class="header-logo">
         <h2 id="room-title"># general</h2>
-        <button id="disconnect-voice-btn" class="btn-danger" style="display: none; padding: 5px 10px;"
-          onclick="disconnectVoice()">Disconnect Voice</button>
+        <button id="disconnect-voice-btn" class="btn-danger" style="display: none; padding: 5px 10px;">Disconnect
+          Voice</button>
       </div>
       <div id="messages"></div>
 
       <div id="input">
         <input id="msg" placeholder="Message">
-        <button onclick="sendMessage()">Send</button>
+        <button id="send-btn">Send</button>
       </div>
 
     </div>

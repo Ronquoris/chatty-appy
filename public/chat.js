@@ -5,7 +5,18 @@ let currentRoom = "general";
 let tabs = {};
 
 window.onload = () => {
-  // Wait to join room until authenticated
+  // Attach Event Listeners to avoid inline scripts (CSP)
+  document.getElementById("login-btn")?.addEventListener("click", login);
+  document.getElementById("register-btn")?.addEventListener("click", register);
+  document.getElementById("send-btn")?.addEventListener("click", sendMessage);
+  document.getElementById("disconnect-voice-btn")?.addEventListener("click", disconnectVoice);
+
+  const msgInput = document.getElementById("msg");
+  if (msgInput) {
+    msgInput.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") sendMessage();
+    });
+  }
 };
 
 function login() {
@@ -54,8 +65,14 @@ socket.on("login-success", (username) => {
   socket.emit("join-room", "general");
 });
 
+socket.on("session-timeout", () => {
+  alert("Session timed out due to inactivity. Please log in again.");
+  window.location.reload();
+});
+
 function openRoom(label, room) {
   currentRoom = room;
+  document.getElementById("room-title").textContent = label;
   messages.innerHTML = "";
   socket.emit("join-room", room);
   addTab(label, room);
@@ -64,6 +81,7 @@ function openRoom(label, room) {
 function openDM(user) {
   const room = "dm_" + [myName, user].sort().join("_");
   currentRoom = room;
+  document.getElementById("room-title").textContent = user;
   messages.innerHTML = "";
   socket.emit("join-dm", { from: myName, to: user });
   addTab(user, room);
@@ -97,12 +115,26 @@ socket.on("chat-message", (m) => {
   const d = document.createElement("div");
   d.className = "message";
   d.id = "m" + m.id;
+  const userSpan = document.createElement("b");
+  userSpan.textContent = m.user;
 
-  d.innerHTML = `
-    <b>${m.user}</b>: ${m.message}
-    <span class="seen">${m.seen ? "✓✓" : "✓"}</span>
-    ${m.user === myName ? `<button onclick="delMsg(${m.id})">🗑️</button>` : ""}
-  `;
+  const textSpan = document.createElement("span");
+  textSpan.textContent = ": " + m.message + " ";
+
+  const seenSpan = document.createElement("span");
+  seenSpan.className = "seen";
+  seenSpan.textContent = m.seen ? "✓✓" : "✓";
+
+  d.appendChild(userSpan);
+  d.appendChild(textSpan);
+  d.appendChild(seenSpan);
+
+  if (m.user === myName) {
+    const delBtn = document.createElement("button");
+    delBtn.onclick = () => delMsg(m.id);
+    delBtn.textContent = "🗑️";
+    d.appendChild(delBtn);
+  }
 
   messages.appendChild(d);
   messages.scrollTop = messages.scrollHeight;
@@ -186,11 +218,26 @@ socket.on("load-messages", (rows) => {
     d.className = "message";
     d.id = "m" + m.id;
 
-    d.innerHTML = `
-      <b>${m.user}</b>: ${m.message}
-      <span class="seen">${m.seen ? "✓✓" : "✓"}</span>
-      ${m.user === myName ? `<button onclick="delMsg(${m.id})">🗑️</button>` : ""}
-    `;
+    const userSpan = document.createElement("b");
+    userSpan.textContent = m.user;
+
+    const textSpan = document.createElement("span");
+    textSpan.textContent = ": " + m.message + " ";
+
+    const seenSpan = document.createElement("span");
+    seenSpan.className = "seen";
+    seenSpan.textContent = m.seen ? "✓✓" : "✓";
+
+    d.appendChild(userSpan);
+    d.appendChild(textSpan);
+    d.appendChild(seenSpan);
+
+    if (m.user === myName) {
+      const delBtn = document.createElement("button");
+      delBtn.onclick = () => delMsg(m.id);
+      delBtn.textContent = "🗑️";
+      d.appendChild(delBtn);
+    }
 
     messages.appendChild(d);
   });

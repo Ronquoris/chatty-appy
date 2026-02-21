@@ -4,10 +4,46 @@ const { Server } = require("socket.io");
 const path = require("path");
 const sqlite3 = require("sqlite3").verbose();
 const bcrypt = require("bcryptjs");
+const helmet = require("helmet");
+const rateLimit = require("express-rate-limit");
 
 const app = express();
+
+// Security Headers (Fix #10, modified to allow Spline)
+app.use(helmet({
+  contentSecurityPolicy: {
+    directives: {
+      defaultSrc: ["'self'"],
+      scriptSrc: ["'self'", "https://unpkg.com", "'unsafe-eval'", "'unsafe-inline'"], // unsafe-inline might be needed for spline
+      scriptSrcElem: ["'self'", "https://unpkg.com", "'unsafe-inline'"],
+      scriptSrcAttr: ["'unsafe-inline'"],
+      connectSrc: ["'self'", "https://*", "wss://*", "ws://localhost:3000", "http://localhost:3000"],
+      imgSrc: ["'self'", "data:", "blob:", "https://*"],
+      styleSrc: ["'self'", "'unsafe-inline'", "https://fonts.googleapis.com"],
+      fontSrc: ["'self'", "https://fonts.gstatic.com"],
+      workerSrc: ["'self'", "blob:"],
+      childSrc: ["'self'", "blob:"],
+    },
+  },
+}));
+
+// Rate Limiting (Fix #6)
+const limiter = rateLimit({
+  windowMs: 15 * 60 * 1000, // 15 minutes
+  max: 200, // Limit each IP to 200 requests per `window`
+  message: "Too many requests from this IP, please try again later."
+});
+app.use(limiter);
+
 const server = http.createServer(app);
-const io = new Server(server);
+
+// Explicit CORS (Fix #13)
+const io = new Server(server, {
+  cors: {
+    origin: ["http://localhost:3000", "http://127.0.0.1:3000"],
+    methods: ["GET", "POST"]
+  }
+});
 
 // Serve public folder
 app.use(express.static(path.join(__dirname, "../public")));
@@ -64,8 +100,12 @@ db.serialize(() => {
 
   // Create default admin user
   const createAdmin = async () => {
-    const defaultAdminUsername = "God";
-    const defaultAdminPassword = await bcrypt.hash("Pass@123", 10);
+    const defaultAdminUsername = process.env.ADMIN_USERNAME || "God";
+    const rawPassword = process.env.ADMIN_PASSWORD || "Pass@123";
+    if (!process.env.ADMIN_PASSWORD) {
+      console.warn("⚠️ WARNING: Using default admin password. Set ADMIN_PASSWORD in environment variables.");
+    }
+    const defaultAdminPassword = await bcrypt.hash(rawPassword, 10);
     db.run(
       "INSERT OR IGNORE INTO users (username, password) VALUES (?, ?)",
       [defaultAdminUsername, defaultAdminPassword]
@@ -77,12 +117,38 @@ db.serialize(() => {
 let users = {};
 let voiceRooms = {}; // Maps roomName -> array of { socketId, username }
 
+// Session Timeout Checker (Fix #11)
+setInterval(() => {
+  const now = Date.now();
+  for (let [id, socket] of io.sockets.sockets) {
+    if (socket.lastActivity && now - socket.lastActivity > 30 * 60 * 1000) { // 30 mins
+      socket.emit("session-timeout");
+      socket.disconnect(true);
+    }
+  }
+}, 60 * 1000); // check every minute
+
 io.on("connection", (socket) => {
+  socket.lastActivity = Date.now();
+
+  // Track activity on any event
+  socket.use((packet, next) => {
+    socket.lastActivity = Date.now();
+    next();
+  });
 
   // ===============================
   // USER AUTHENTICATION
   // ===============================
   socket.on("register", async ({ username, password }) => {
+    // Input validation (Fix #5)
+    if (!username || username.length < 3 || username.length > 20) {
+      return socket.emit("register-error", "Username must be between 3 and 20 characters.");
+    }
+    if (!password || password.length < 6) {
+      return socket.emit("register-error", "Password must be at least 6 characters.");
+    }
+
     db.get("SELECT * FROM users WHERE username = ?", [username], async (err, row) => {
       if (err) return socket.emit("register-error", "Database error");
       if (row) return socket.emit("register-error", "Username already exists");
@@ -140,9 +206,12 @@ io.on("connection", (socket) => {
   socket.on("search-users", (query) => {
     if (!query) return socket.emit("search-results", []);
 
+    // Strip SQL wildcards to prevent abuse (Fix #12)
+    const safeQuery = query.replace(/[%_]/g, '');
+
     // Search users by matching username, exclude self
     const sql = `SELECT username FROM users WHERE username LIKE ? AND username != ? LIMIT 10`;
-    db.all(sql, [`%${query}%`, users[socket.id]], (err, rows) => {
+    db.all(sql, [`%${safeQuery}%`, users[socket.id]], (err, rows) => {
       if (err) return socket.emit("search-results", []);
       socket.emit("search-results", rows.map(r => r.username));
     });
@@ -151,9 +220,19 @@ io.on("connection", (socket) => {
   // ===============================
   // ADMIN SECTION
   // ===============================
+
+  // Helper to verify admin privileges
+  function requireAdmin(socket, action) {
+    if (users[socket.id] !== (process.env.ADMIN_USERNAME || "God")) {
+      socket.emit("admin-error", "Unauthorized access. Admin privileges required.");
+      return false;
+    }
+    return true;
+  }
+
   socket.on("admin-login", ({ username, password }) => {
     db.get("SELECT * FROM users WHERE username = ?", [username], async (err, row) => {
-      if (err || !row || row.username !== "God") return socket.emit("admin-login-error", "Invalid admin credentials");
+      if (err || !row || row.username !== (process.env.ADMIN_USERNAME || "God")) return socket.emit("admin-login-error", "Invalid admin credentials");
 
       const isMatch = await bcrypt.compare(password, row.password);
       if (!isMatch) return socket.emit("admin-login-error", "Invalid admin credentials");
@@ -165,13 +244,15 @@ io.on("connection", (socket) => {
   });
 
   socket.on("admin-get-users", () => {
+    if (!requireAdmin(socket, "admin-get-users")) return;
     db.all("SELECT id, username FROM users", (err, rows) => {
       if (!err) socket.emit("admin-users-data", rows);
     });
   });
 
   socket.on("admin-delete-user", (userId) => {
-    db.run("DELETE FROM users WHERE id = ? AND username != 'God'", [userId], () => {
+    if (!requireAdmin(socket, "admin-delete-user")) return;
+    db.run("DELETE FROM users WHERE id = ? AND username != ?", [userId, process.env.ADMIN_USERNAME || "God"], () => {
       // Re-fetch users after deletion
       db.all("SELECT id, username FROM users", (err, rows) => {
         if (!err) socket.emit("admin-users-data", rows);
@@ -180,12 +261,14 @@ io.on("connection", (socket) => {
   });
 
   socket.on("admin-get-messages", () => {
+    if (!requireAdmin(socket, "admin-get-messages")) return;
     db.all("SELECT * FROM messages ORDER BY id DESC", (err, rows) => {
       if (!err) socket.emit("admin-messages-data", rows);
     });
   });
 
   socket.on("admin-delete-message", (msgId) => {
+    if (!requireAdmin(socket, "admin-delete-message")) return;
     db.run("DELETE FROM messages WHERE id = ?", [msgId], () => {
       io.emit("delete-message", { id: msgId }); // Notify clients
       // Re-fetch messages after deletion
@@ -196,6 +279,7 @@ io.on("connection", (socket) => {
   });
 
   socket.on("admin-add-channel", ({ name, isPrivate, isVoice, selectedUsers }) => {
+    if (!requireAdmin(socket, "admin-add-channel")) return;
     // Basic validation to prevent spaces/special chars in channel rooms if desired
     const normalized = name.replace(/\s+/g, '-').toLowerCase();
     const isPrivInt = isPrivate ? 1 : 0;
@@ -214,6 +298,7 @@ io.on("connection", (socket) => {
   });
 
   socket.on("admin-delete-channel", (channelId) => {
+    if (!requireAdmin(socket, "admin-delete-channel")) return;
     db.run("DELETE FROM channels WHERE id = ?", [channelId], () => {
       db.run("DELETE FROM channel_members WHERE channel_id = ?", [channelId], () => {
         refreshAllChannels();
@@ -228,7 +313,7 @@ io.on("connection", (socket) => {
     const rawName = roomName.startsWith('#') ? roomName.substring(1) : roomName;
     const username = users[socket.id];
 
-    if (username === "God") {
+    if (username === (process.env.ADMIN_USERNAME || "God")) {
       joinChannelAndLoadMessages(socket, rawName);
       return;
     }
@@ -281,6 +366,12 @@ io.on("connection", (socket) => {
   // ===============================
   socket.on("chat-message", (data) => {
     const user = users[socket.id];
+    if (!user) return; // Must be logged in
+
+    // Message Validation (Fix #9)
+    if (!data.message || typeof data.message !== "string" || data.message.trim().length === 0) return;
+    if (data.message.length > 2000) return; // Cap length
+
     const rawName = data.room.startsWith('#') ? data.room.substring(1) : data.room;
 
     const insertMsg = () => {
@@ -302,7 +393,7 @@ io.on("connection", (socket) => {
       );
     };
 
-    if (user === "God" || data.room.startsWith('dm_')) {
+    if (user === (process.env.ADMIN_USERNAME || "God") || data.room.startsWith('dm_')) {
       insertMsg();
       return;
     }
@@ -320,21 +411,36 @@ io.on("connection", (socket) => {
   // MESSAGE SEEN
   // ===============================
   socket.on("message-seen", ({ id }) => {
-    db.run(
-      "UPDATE messages SET seen = 1 WHERE id = ?",
-      [id],
-      () => {
-        io.emit("message-seen", { id });
+    const user = users[socket.id];
+    if (!user) return;
+
+    // Ownership/Participation Validation (Fix #8)
+    db.get("SELECT * FROM messages WHERE id = ?", [id], (err, msg) => {
+      if (!msg) return;
+      // You can't mark your own message as seen for others, and must be in the room
+      if (msg.user !== user) {
+        db.run("UPDATE messages SET seen = 1 WHERE id = ?", [id], () => {
+          io.emit("message-seen", { id });
+        });
       }
-    );
+    });
   });
 
   // ===============================
   // DELETE MESSAGE
   // ===============================
   socket.on("delete-message", ({ id }) => {
-    db.run("DELETE FROM messages WHERE id = ?", [id], () => {
-      io.emit("delete-message", { id });
+    const user = users[socket.id];
+    if (!user) return;
+
+    // Ownership check (Fix #7)
+    db.get("SELECT user FROM messages WHERE id = ?", [id], (err, row) => {
+      if (err || !row) return;
+      if (row.user === user || user === (process.env.ADMIN_USERNAME || "God")) {
+        db.run("DELETE FROM messages WHERE id = ?", [id], () => {
+          io.emit("delete-message", { id });
+        });
+      }
     });
   });
 

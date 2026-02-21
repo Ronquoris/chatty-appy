@@ -134,7 +134,7 @@
             <input id="auth-username" placeholder="Admin Username">
             <input id="auth-password" type="password" placeholder="Admin Password">
             <div style="margin-top: 10px; display: flex; gap: 10px; justify-content: center;">
-                <button onclick="adminLogin()">Login</button>
+                <button id="admin-login-btn">Login</button>
             </div>
             <div id="auth-error" style="color: var(--danger); margin-top: 10px; min-height: 20px;"></div>
             <div style="margin-top: 15px; font-size: 0.9em;">
@@ -154,9 +154,9 @@
                         <input type="checkbox" id="is-voice-checkbox"> Voice Channel
                     </label>
                     <label>
-                        <input type="checkbox" id="is-private-checkbox" onchange="togglePrivateUI()"> Private Channel
+                        <input type="checkbox" id="is-private-checkbox"> Private Channel
                     </label>
-                    <button class="btn-primary" onclick="addChannel()">Add Channel</button>
+                    <button class="btn-primary" id="add-channel-btn">Add Channel</button>
                 </div>
                 <div id="private-users-selection" style="display: none;">
                     <!-- Checkboxes for users injected here -->

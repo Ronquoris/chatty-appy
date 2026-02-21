@@ -3,6 +3,19 @@ const socket = io();
 // ===============================
 // ADMIN AUTHENTICATION
 // ===============================
+
+document.addEventListener("DOMContentLoaded", () => {
+    document.getElementById("admin-login-btn")?.addEventListener("click", adminLogin);
+    document.getElementById("add-channel-btn")?.addEventListener("click", addChannel);
+    document.getElementById("is-private-checkbox")?.addEventListener("change", togglePrivateUI);
+
+    const authPasswordField = document.getElementById("auth-password");
+    if (authPasswordField) {
+        authPasswordField.addEventListener("keydown", (e) => {
+            if (e.key === "Enter") adminLogin();
+        });
+    }
+});
 function adminLogin() {
     const username = document.getElementById("auth-username").value.trim();
     const password = document.getElementById("auth-password").value;
@@ -35,6 +48,11 @@ socket.on("admin-login-success", () => {
     // Let's rely on the fact that any login triggers a channel fetch for that socket. So we can just listen to channels-update
 });
 
+socket.on("session-timeout", () => {
+    alert("Admin session timed out due to inactivity.");
+    window.location.reload();
+});
+
 // ===============================
 // ADMIN DASHBOARD LOGIC
 // ===============================
@@ -51,10 +69,19 @@ socket.on("channels-update", (channels) => {
         item.style.flex = "0 1 auto";
         const lockIcon = ch.is_private ? '&#128274; ' : '';
         const voiceIcon = ch.is_voice ? '&#128266; ' : '';
-        item.innerHTML = `
-      <span style="margin-right: 15px;">${lockIcon}${voiceIcon}# ${ch.name}</span>
-      <button class="btn-danger" style="padding: 2px 5px;" onclick="deleteChannel(${ch.id})">Delete</button>
-    `;
+
+        const textSpan = document.createElement("span");
+        textSpan.style.marginRight = "15px";
+        textSpan.innerHTML = `${lockIcon}${voiceIcon}# ${ch.name}`;
+
+        const delBtn = document.createElement("button");
+        delBtn.className = "btn-danger";
+        delBtn.style.padding = "2px 5px";
+        delBtn.textContent = "Delete";
+        delBtn.addEventListener("click", () => deleteChannel(ch.id));
+
+        item.appendChild(textSpan);
+        item.appendChild(delBtn);
         list.appendChild(item);
     });
 });
@@ -102,15 +129,25 @@ socket.on("admin-users-data", (users) => {
         item.className = "admin-item";
         item.dataset.username = u.username.toLowerCase(); // Store lowercase username for easy filtering
 
-        // Prevent deleting the main admin
-        const deleteBtn = u.username === "God"
-            ? `<span style="color:#888; font-size: 0.8em;">Root Admin</span>`
-            : `<button class="btn-danger" onclick="deleteUser(${u.id})">Delete User</button>`;
-
         item.innerHTML = `
-      <span><b>ID:</b> ${u.id} | <b>User:</b> ${u.username}</span>
-      ${deleteBtn}
+      <span><b>ID:</b> ${u.id} | <b>User:</b> <span class="safe-username"></span></span>
     `;
+        item.querySelector('.safe-username').textContent = u.username;
+
+        if (u.username === "God") {
+            const rootSpan = document.createElement("span");
+            rootSpan.style.color = "#888";
+            rootSpan.style.fontSize = "0.8em";
+            rootSpan.textContent = "Root Admin";
+            item.appendChild(rootSpan);
+        } else {
+            const delBtn = document.createElement("button");
+            delBtn.className = "btn-danger";
+            delBtn.textContent = "Delete User";
+            delBtn.addEventListener("click", () => deleteUser(u.id));
+            item.appendChild(delBtn);
+        }
+
         list.appendChild(item);
 
         // Populate Private Channel User Checkboxes
@@ -158,11 +195,19 @@ socket.on("admin-messages-data", (msgs) => {
         item.className = "admin-item";
         item.innerHTML = `
       <span>
-        <b>ID:</b> ${m.id} | <b>Room:</b> ${m.room} | <b>Form:</b> ${m.user} <br>
-        <span style="color:#aaa;">"${m.message}"</span>
+        <b>ID:</b> ${m.id} | <b>Room:</b> ${m.room} | <b>Form:</b> <span class="safe-user"></span> <br>
+        <span style="color:#aaa;" class="safe-msg"></span>
       </span>
-      <button class="btn-danger" onclick="deleteMessage(${m.id})">Delete Msg</button>
     `;
+        item.querySelector('.safe-user').textContent = m.user;
+        item.querySelector('.safe-msg').textContent = `"${m.message}"`;
+
+        const delBtn = document.createElement("button");
+        delBtn.className = "btn-danger";
+        delBtn.textContent = "Delete Msg";
+        delBtn.addEventListener("click", () => deleteMessage(m.id));
+        item.appendChild(delBtn);
+
         list.appendChild(item);
     });
 });
