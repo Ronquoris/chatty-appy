@@ -2,7 +2,8 @@
 <html>
 
 <head>
-  <title>Chat App with Voice</title>
+  <title>Chatty Appy</title>
+  <link rel="icon" type="image/png" href="chatapp_logo.png">
   <link rel="stylesheet" href="style.css">
   <script src="/socket.io/socket.io.js"></script>
   <script type="module" src="https://unpkg.com/@splinetool/viewer@1.9.48/build/spline-viewer.js"></script>
@@ -18,7 +19,7 @@
     </div>
 
     <div class="auth-box" style="position: relative; z-index: 1;">
-      <h2>Welcome to Chat</h2>
+      <h2>Welcome to Chatty Appy</h2>
       <input id="auth-username" placeholder="Username">
       <input id="auth-password" type="password" placeholder="Password">
       <div style="margin-top: 10px; display: flex; gap: 10px; justify-content: center;">
@@ -46,6 +47,7 @@
 
     <div id="chatbox">
       <div id="chat-header">
+        <img src="chatapp_logo.png" alt="Chatty Appy" class="header-logo">
         <h2 id="room-title"># general</h2>
         <button id="disconnect-voice-btn" class="btn-danger" style="display: none; padding: 5px 10px;"
           onclick="disconnectVoice()">Disconnect Voice</button>

@@ -1,5 +1,5 @@
 /* =======================================
-   CHAT APP — PREMIUM DARK THEME
+   CHATTY APPY — PREMIUM DARK THEME
    ======================================= */
 
 @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap');
@@ -335,6 +335,15 @@ body {
     opacity: 1;
     transform: translateY(0);
   }
+}
+
+.header-logo {
+  width: 32px;
+  height: 32px;
+  border-radius: 50%;
+  object-fit: cover;
+  margin-right: 0.625rem;
+  filter: drop-shadow(0 0 6px rgba(124, 106, 239, 0.4));
 }
 
 #chat-header h2 {
