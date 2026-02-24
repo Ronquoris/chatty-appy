@@ -1,3 +1,4 @@
+require("dotenv").config();
 const express = require("express");
 const http = require("http");
 const { Server } = require("socket.io");
@@ -54,6 +55,10 @@ app.use(express.static(path.join(__dirname, "../public")));
 
 const db = new sqlite3.Database("./chat.db");
 
+// Performance: Enable WAL mode for concurrent reads during writes
+db.run("PRAGMA journal_mode=WAL");
+db.run("PRAGMA busy_timeout=5000");
+
 db.serialize(() => {
   db.run(`
     CREATE TABLE IF NOT EXISTS messages (
@@ -86,10 +91,27 @@ db.serialize(() => {
       PRIMARY KEY (channel_id, username)
     )
   `);
+  db.run(`
+    CREATE TABLE IF NOT EXISTS dm_requests (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      sender TEXT,
+      receiver TEXT,
+      status TEXT CHECK(status IN ('pending', 'accepted', 'rejected')) DEFAULT 'pending',
+      UNIQUE(sender, receiver)
+    )
+  `);
 
   // Handle migration gracefully if columns don't exist yet from a previous version
   db.run("ALTER TABLE channels ADD COLUMN is_private INTEGER DEFAULT 0", (err) => { /* ignore if exists */ });
   db.run("ALTER TABLE channels ADD COLUMN is_voice INTEGER DEFAULT 0", (err) => { /* ignore if exists */ });
+
+  // Performance: Add indexes for frequent query patterns
+  db.run("CREATE INDEX IF NOT EXISTS idx_messages_room ON messages(room)");
+  db.run("CREATE INDEX IF NOT EXISTS idx_dm_requests_sender ON dm_requests(sender)");
+  db.run("CREATE INDEX IF NOT EXISTS idx_dm_requests_receiver ON dm_requests(receiver)");
+  db.run("CREATE INDEX IF NOT EXISTS idx_dm_requests_pair ON dm_requests(sender, receiver)");
+  db.run("CREATE INDEX IF NOT EXISTS idx_channel_members_username ON channel_members(username)");
+  db.run("CREATE INDEX IF NOT EXISTS idx_channel_members_channel ON channel_members(channel_id)");
 
   // Create default channels
   const defaultChannels = ["general", "gaming", "coding"];
@@ -98,24 +120,84 @@ db.serialize(() => {
   });
 
 
-  // Create default admin user
-  const createAdmin = async () => {
-    const defaultAdminUsername = process.env.ADMIN_USERNAME || "God";
-    const rawPassword = process.env.ADMIN_PASSWORD || "Pass@123";
-    if (!process.env.ADMIN_PASSWORD) {
-      console.warn("⚠️ WARNING: Using default admin password. Set ADMIN_PASSWORD in environment variables.");
+  // Create admins from .env
+  const createAdmins = async () => {
+    let adminsList = process.env.ADMINS;
+    if (!adminsList) {
+      console.warn("⚠️ WARNING: No ADMINS environment variable found. Falling back to default God:Pass@123.");
+      adminsList = "God:Pass@123";
     }
-    const defaultAdminPassword = await bcrypt.hash(rawPassword, 10);
-    db.run(
-      "INSERT OR IGNORE INTO users (username, password) VALUES (?, ?)",
-      [defaultAdminUsername, defaultAdminPassword]
-    );
+
+    const adminPairs = adminsList.split(',').map(s => s.trim()).filter(Boolean);
+    for (const pair of adminPairs) {
+      const parts = pair.split(':');
+      if (parts.length >= 2) {
+        const adminUsername = parts[0].trim();
+        const rawPassword = parts.slice(1).join(':').trim(); // join back any extra colons in pass
+        const adminPassword = await bcrypt.hash(rawPassword, 10);
+
+        db.get("SELECT * FROM users WHERE username = ?", [adminUsername], (err, row) => {
+          if (!row) {
+            db.run(
+              "INSERT INTO users (username, password) VALUES (?, ?)",
+              [adminUsername, adminPassword]
+            );
+          } else {
+            // Optional: update password to match .env if it already exists
+            db.run("UPDATE users SET password = ? WHERE username = ?", [adminPassword, adminUsername]);
+          }
+        });
+      }
+    }
   };
-  createAdmin();
+  createAdmins();
 });
 
-let users = {};
+let users = {}; // socketId -> username
+let usernameToSockets = {}; // username -> Set of socketIds (reverse map for O(1) lookup)
 let voiceRooms = {}; // Maps roomName -> array of { socketId, username }
+
+// Helpers to keep both maps in sync
+function trackUser(socketId, username) {
+  users[socketId] = username;
+  if (!usernameToSockets[username]) usernameToSockets[username] = new Set();
+  usernameToSockets[username].add(socketId);
+}
+
+function untrackUser(socketId) {
+  const username = users[socketId];
+  if (username && usernameToSockets[username]) {
+    usernameToSockets[username].delete(socketId);
+    if (usernameToSockets[username].size === 0) delete usernameToSockets[username];
+  }
+  delete users[socketId];
+}
+
+function getSocketsForUser(username) {
+  const ids = usernameToSockets[username];
+  if (!ids) return [];
+  const sockets = [];
+  for (const id of ids) {
+    const s = io.sockets.sockets.get(id);
+    if (s) sockets.push(s);
+  }
+  return sockets;
+}
+
+// Debounced refreshAllChannels to prevent DB flood
+let refreshTimer = null;
+function debouncedRefreshAllChannels() {
+  if (refreshTimer) clearTimeout(refreshTimer);
+  refreshTimer = setTimeout(() => {
+    refreshTimer = null;
+    for (const [socketId, username] of Object.entries(users)) {
+      const targetSocket = io.sockets.sockets.get(socketId);
+      if (targetSocket) {
+        sendChannelsToUser(socketId, username, targetSocket);
+      }
+    }
+  }, 500);
+}
 
 // Session Timeout Checker (Fix #11)
 setInterval(() => {
@@ -145,6 +227,12 @@ io.on("connection", (socket) => {
     if (!username || username.length < 3 || username.length > 20) {
       return socket.emit("register-error", "Username must be between 3 and 20 characters.");
     }
+
+    // Prevent registering usernames with 'admin'
+    if (username.toLowerCase().includes('admin')) {
+      return socket.emit("register-error", "Username cannot contain 'admin'.");
+    }
+
     if (!password || password.length < 6) {
       return socket.emit("register-error", "Password must be at least 6 characters.");
     }
@@ -168,17 +256,52 @@ io.on("connection", (socket) => {
       const isMatch = await bcrypt.compare(password, row.password);
       if (!isMatch) return socket.emit("login-error", "Invalid username or password");
 
-      users[socket.id] = username;
-      socket.emit("login-success", username);
+      trackUser(socket.id, username);
 
-      // Send personalized channels
+      // Send the admin list so frontend knows who to style orange
+      socket.emit("login-success", { username, adminList: getAdminList() });
+
+      // Send personalized channels and DM details
       sendChannelsToUser(socket.id, username, socket);
+      sendDMRequestsToUser(username, socket);
+      sendAcceptedDMsToUser(username, socket);
     });
   });
 
+  function sendDMRequestsToUser(username, targetSocket) {
+    db.all("SELECT * FROM dm_requests WHERE receiver = ? AND status = 'pending'", [username], (err, rows) => {
+      if (!err && targetSocket) targetSocket.emit("pending-dm-requests", rows);
+    });
+  }
+
+  function sendAcceptedDMsToUser(username, targetSocket) {
+    db.all(`
+      SELECT sender AS user FROM dm_requests WHERE receiver = ? AND status = 'accepted'
+      UNION
+      SELECT receiver AS user FROM dm_requests WHERE sender = ? AND status = 'accepted'
+    `, [username, username], (err, rows) => {
+      if (!err && targetSocket) {
+        const users = rows.map(r => r.user);
+        targetSocket.emit("accepted-dms-list", users);
+      }
+    });
+  }
+
+  function isAdmin(username) {
+    if (!username) return false;
+    let adminsList = process.env.ADMINS || "God:Pass@123";
+    const adminUsernames = adminsList.split(',').map(s => s.split(':')[0].trim());
+    return adminUsernames.includes(username);
+  }
+
+  function getAdminList() {
+    let adminsList = process.env.ADMINS || "God:Pass@123";
+    return adminsList.split(',').map(s => s.split(':')[0].trim());
+  }
+
   // Helper to send correct channels to a specific socket
   function sendChannelsToUser(socketId, username, targetSocket) {
-    if (username === "God") {
+    if (isAdmin(username)) {
       db.all("SELECT * FROM channels", (err, rows) => {
         if (!err && targetSocket) targetSocket.emit("channels-update", rows);
       });
@@ -195,12 +318,7 @@ io.on("connection", (socket) => {
 
   // Helper to refresh channels for all connected authenticated users
   function refreshAllChannels() {
-    for (const [socketId, username] of Object.entries(users)) {
-      const targetSocket = io.sockets.sockets.get(socketId);
-      if (targetSocket) {
-        sendChannelsToUser(socketId, username, targetSocket);
-      }
-    }
+    debouncedRefreshAllChannels();
   }
 
   socket.on("search-users", (query) => {
@@ -223,7 +341,8 @@ io.on("connection", (socket) => {
 
   // Helper to verify admin privileges
   function requireAdmin(socket, action) {
-    if (users[socket.id] !== (process.env.ADMIN_USERNAME || "God")) {
+    const username = users[socket.id];
+    if (!isAdmin(username)) {
       socket.emit("admin-error", "Unauthorized access. Admin privileges required.");
       return false;
     }
@@ -232,13 +351,14 @@ io.on("connection", (socket) => {
 
   socket.on("admin-login", ({ username, password }) => {
     db.get("SELECT * FROM users WHERE username = ?", [username], async (err, row) => {
-      if (err || !row || row.username !== (process.env.ADMIN_USERNAME || "God")) return socket.emit("admin-login-error", "Invalid admin credentials");
+      if (err || !row || !isAdmin(row.username)) return socket.emit("admin-login-error", "Invalid admin credentials");
 
       const isMatch = await bcrypt.compare(password, row.password);
       if (!isMatch) return socket.emit("admin-login-error", "Invalid admin credentials");
 
-      users[socket.id] = username;
+      trackUser(socket.id, username);
       socket.emit("admin-login-success");
+      socket.emit("login-success", { username, adminList: getAdminList() }); // Ensure styling applies to admins directly logging into the panel if needed in the future
       sendChannelsToUser(socket.id, username, socket);
     });
   });
@@ -252,10 +372,17 @@ io.on("connection", (socket) => {
 
   socket.on("admin-delete-user", (userId) => {
     if (!requireAdmin(socket, "admin-delete-user")) return;
-    db.run("DELETE FROM users WHERE id = ? AND username != ?", [userId, process.env.ADMIN_USERNAME || "God"], () => {
-      // Re-fetch users after deletion
-      db.all("SELECT id, username FROM users", (err, rows) => {
-        if (!err) socket.emit("admin-users-data", rows);
+
+    // Prevent deleting admins from the panel
+    db.get("SELECT username FROM users WHERE id = ?", [userId], (err, row) => {
+      if (row && isAdmin(row.username)) {
+        return; // Don't delete admins
+      }
+      db.run("DELETE FROM users WHERE id = ?", [userId], () => {
+        // Re-fetch users after deletion
+        db.all("SELECT id, username FROM users", (err, rows) => {
+          if (!err) socket.emit("admin-users-data", rows);
+        });
       });
     });
   });
@@ -313,7 +440,7 @@ io.on("connection", (socket) => {
     const rawName = roomName.startsWith('#') ? roomName.substring(1) : roomName;
     const username = users[socket.id];
 
-    if (username === (process.env.ADMIN_USERNAME || "God")) {
+    if (isAdmin(username)) {
       joinChannelAndLoadMessages(socket, rawName);
       return;
     }
@@ -335,18 +462,39 @@ io.on("connection", (socket) => {
 
   function joinChannelAndLoadMessages(socket, room) {
     socket.join(room);
+    // Performance: Paginated message loading (latest 50)
+    const offset = 0;
     db.all(
-      "SELECT * FROM messages WHERE room = ? ORDER BY id ASC",
-      [room],
+      "SELECT * FROM messages WHERE room = ? ORDER BY id DESC LIMIT 50 OFFSET ?",
+      [room, offset],
       (err, rows) => {
         if (!err) {
-          socket.emit("load-messages", rows);
+          // Reverse to show oldest-first in the UI
+          socket.emit("load-messages", rows.reverse());
         }
       }
     );
   }
 
   socket.on("join-dm", ({ from, to }) => {
+    if (isAdmin(from) || isAdmin(to)) {
+      proceedJoinDM(from, to, socket);
+      return;
+    }
+    // Verify an accepted DM request exists
+    db.get(`
+      SELECT * FROM dm_requests 
+      WHERE ((sender = ? AND receiver = ?) OR (sender = ? AND receiver = ?)) AND status = 'accepted'
+    `, [from, to, to, from], (err, row) => {
+      if (row) {
+        proceedJoinDM(from, to, socket);
+      } else {
+        socket.emit("room-access-denied", "You must have an accepted DM request to message this user.");
+      }
+    });
+  });
+
+  function proceedJoinDM(from, to, socket) {
     const room = "dm_" + [from, to].sort().join("_");
     socket.join(room);
 
@@ -359,6 +507,69 @@ io.on("connection", (socket) => {
         }
       }
     );
+  }
+
+  // ===============================
+  // DM REQUESTS
+  // ===============================
+  socket.on("send-dm-request", (receiver) => {
+    const sender = users[socket.id];
+    if (!sender || sender === receiver) return;
+
+    db.get("SELECT * FROM users WHERE username = ?", [receiver], (err, row) => {
+      if (err || !row) return socket.emit("dm-request-error", "User not found.");
+
+      db.get("SELECT * FROM dm_requests WHERE (sender = ? AND receiver = ?) OR (sender = ? AND receiver = ?)", [sender, receiver, receiver, sender], (err, existing) => {
+        if (existing) {
+          if (existing.status === 'accepted') return socket.emit("dm-request-error", "You are already connected with this user.");
+          if (existing.status === 'pending') return socket.emit("dm-request-error", "A request already exists between you and this user.");
+          // If rejected, allow re-sending? For now, yes, we can update it to pending.
+          db.run("UPDATE dm_requests SET status = 'pending', sender = ?, receiver = ? WHERE id = ?", [sender, receiver, existing.id], function () {
+            notifyReceiverOfNewRequest(receiver, { id: existing.id, sender, receiver, status: 'pending' });
+            socket.emit("dm-request-success", `Request sent to ${receiver}.`);
+          });
+        } else {
+          db.run("INSERT INTO dm_requests (sender, receiver, status) VALUES (?, ?, 'pending')", [sender, receiver], function (err) {
+            if (err) return socket.emit("dm-request-error", "Failed to send request.");
+            socket.emit("dm-request-success", `Request sent to ${receiver}.`);
+            notifyReceiverOfNewRequest(receiver, { id: this.lastID, sender, receiver, status: 'pending' });
+          });
+        }
+      });
+    });
+  });
+
+  function notifyReceiverOfNewRequest(receiver, requestObj) {
+    // Performance: O(1) lookup instead of iterating all users
+    for (const targetSocket of getSocketsForUser(receiver)) {
+      targetSocket.emit("new-dm-request", requestObj);
+    }
+  }
+
+  socket.on("accept-dm-request", (requestId) => {
+    const receiver = users[socket.id];
+    if (!receiver) return;
+
+    db.get("SELECT * FROM dm_requests WHERE id = ? AND receiver = ?", [requestId, receiver], (err, req) => {
+      if (req && req.status === 'pending') {
+        db.run("UPDATE dm_requests SET status = 'accepted' WHERE id = ?", [requestId], () => {
+          sendAcceptedDMsToUser(receiver, socket);
+          // Performance: O(1) lookup to notify sender
+          for (const targetSocket of getSocketsForUser(req.sender)) {
+            sendAcceptedDMsToUser(req.sender, targetSocket);
+          }
+        });
+      }
+    });
+  });
+
+  socket.on("reject-dm-request", (requestId) => {
+    const receiver = users[socket.id];
+    if (!receiver) return;
+
+    db.run("UPDATE dm_requests SET status = 'rejected' WHERE id = ? AND receiver = ?", [requestId, receiver], () => {
+      sendDMRequestsToUser(receiver, socket); // refresh list
+    });
   });
 
   // ===============================
@@ -393,16 +604,30 @@ io.on("connection", (socket) => {
       );
     };
 
-    if (user === (process.env.ADMIN_USERNAME || "God") || data.room.startsWith('dm_')) {
+    if (isAdmin(user)) {
       insertMsg();
+      return;
+    }
+
+    if (data.room.startsWith('dm_')) {
+      const parts = data.room.replace('dm_', '').split('_');
+      if (parts.length === 2) {
+        const otherUser = parts[0] === user ? parts[1] : parts[0];
+        db.get(`
+          SELECT * FROM dm_requests 
+          WHERE ((sender = ? AND receiver = ?) OR (sender = ? AND receiver = ?)) AND status = 'accepted'
+        `, [user, otherUser, otherUser, user], (err, row) => {
+          if (row) insertMsg();
+        });
+      }
       return;
     }
 
     db.get(`
       SELECT c.* FROM channels c 
       LEFT JOIN channel_members cm ON c.id = cm.channel_id 
-      WHERE c.name = ? AND (c.is_private = 0 OR cm.username = ?)
-    `, [rawName, user], (err, row) => {
+      WHERE c.name = ? AND(c.is_private = 0 OR cm.username = ?)
+              `, [rawName, user], (err, row) => {
       if (row) insertMsg();
     });
   });
@@ -415,15 +640,36 @@ io.on("connection", (socket) => {
     if (!user) return;
 
     // Ownership/Participation Validation (Fix #8)
-    db.get("SELECT * FROM messages WHERE id = ?", [id], (err, msg) => {
+    db.get("SELECT * FROM messages WHERE id = ? AND user != ?", [id, user], (err, msg) => {
       if (!msg) return;
-      // You can't mark your own message as seen for others, and must be in the room
-      if (msg.user !== user) {
-        db.run("UPDATE messages SET seen = 1 WHERE id = ?", [id], () => {
-          io.emit("message-seen", { id });
-        });
-      }
+      db.run("UPDATE messages SET seen = 1 WHERE id = ?", [id], () => {
+        // Performance: Scope broadcast to room instead of all sockets
+        io.to(msg.room).emit("message-seen", { id });
+      });
     });
+  });
+
+  // Performance: Batched seen updates — mark many messages seen in one go
+  socket.on("batch-message-seen", ({ ids }) => {
+    const user = users[socket.id];
+    if (!user || !Array.isArray(ids) || ids.length === 0) return;
+    // Cap batch size to prevent abuse
+    const batch = ids.slice(0, 100);
+    const placeholders = batch.map(() => '?').join(',');
+    db.run(
+      `UPDATE messages SET seen = 1 WHERE id IN (${placeholders}) AND user != ?`,
+      [...batch, user],
+      function (err) {
+        if (!err && this.changes > 0) {
+          // Get the room from the first message to scope the broadcast
+          db.get("SELECT room FROM messages WHERE id = ?", [batch[0]], (err, row) => {
+            if (row) {
+              batch.forEach(id => io.to(row.room).emit("message-seen", { id }));
+            }
+          });
+        }
+      }
+    );
   });
 
   // ===============================
@@ -434,11 +680,12 @@ io.on("connection", (socket) => {
     if (!user) return;
 
     // Ownership check (Fix #7)
-    db.get("SELECT user FROM messages WHERE id = ?", [id], (err, row) => {
+    db.get("SELECT user, room FROM messages WHERE id = ?", [id], (err, row) => {
       if (err || !row) return;
-      if (row.user === user || user === (process.env.ADMIN_USERNAME || "God")) {
+      if (row.user === user || isAdmin(user)) {
         db.run("DELETE FROM messages WHERE id = ?", [id], () => {
-          io.emit("delete-message", { id });
+          // Performance: Scope broadcast to room instead of all sockets
+          io.to(row.room).emit("delete-message", { id });
         });
       }
     });
@@ -498,9 +745,23 @@ io.on("connection", (socket) => {
     }
   }
 
+  // Performance: Load older messages on scroll-up
+  socket.on("load-more-messages", ({ room, beforeId }) => {
+    const rawName = room.startsWith('#') ? room.substring(1) : room;
+    db.all(
+      "SELECT * FROM messages WHERE room = ? AND id < ? ORDER BY id DESC LIMIT 50",
+      [rawName, beforeId],
+      (err, rows) => {
+        if (!err) {
+          socket.emit("more-messages", rows.reverse());
+        }
+      }
+    );
+  });
+
   socket.on("disconnect", () => {
     leaveVoiceRoom(socket.id);
-    delete users[socket.id];
+    untrackUser(socket.id);
   });
 
 });
