@@ -1,8 +1,10 @@
 const socket = io();
 
-let myName = "";
 let currentRoom = "general";
 let tabs = {};
+let adminList = [];
+let roomSwitchTimer = null;
+let isLoadingMore = false;
 
 window.onload = () => {
   // Attach Event Listeners to avoid inline scripts (CSP)
@@ -58,8 +60,14 @@ socket.on("register-success", () => {
   }, 3000);
 });
 
-socket.on("login-success", (username) => {
-  myName = username;
+socket.on("login-success", (data) => {
+  // Backwards compatibility if server just sends string or the new object
+  if (typeof data === "string") {
+    myName = data;
+  } else {
+    myName = data.username;
+    adminList = data.adminList || [];
+  }
   document.getElementById("auth").style.display = "none";
   document.getElementById("app").style.display = "flex";
   socket.emit("join-room", "general");
@@ -71,20 +79,38 @@ socket.on("session-timeout", () => {
 });
 
 function openRoom(label, room) {
-  currentRoom = room;
-  document.getElementById("room-title").textContent = label;
-  messages.innerHTML = "";
-  socket.emit("join-room", room);
-  addTab(label, room);
+  // Performance: Debounce rapid room switching
+  if (roomSwitchTimer) clearTimeout(roomSwitchTimer);
+  roomSwitchTimer = setTimeout(() => {
+    currentRoom = room;
+    isLoadingMore = false; // Reset pagination for new room
+    document.getElementById("room-title").textContent = label;
+    messages.innerHTML = "";
+    socket.emit("join-room", room);
+    addTab(label, room);
+    highlightActiveChannel(room);
+  }, 150);
 }
 
 function openDM(user) {
-  const room = "dm_" + [myName, user].sort().join("_");
-  currentRoom = room;
-  document.getElementById("room-title").textContent = user;
-  messages.innerHTML = "";
-  socket.emit("join-dm", { from: myName, to: user });
-  addTab(user, room);
+  if (roomSwitchTimer) clearTimeout(roomSwitchTimer);
+  roomSwitchTimer = setTimeout(() => {
+    const room = "dm_" + [myName, user].sort().join("_");
+    currentRoom = room;
+    document.getElementById("room-title").textContent = user;
+    messages.innerHTML = "";
+    socket.emit("join-dm", { from: myName, to: user });
+    addTab(user, room);
+    highlightActiveChannel(room);
+  }, 150);
+}
+
+// Highlight active channel/DM in sidebar
+function highlightActiveChannel(room) {
+  document.querySelectorAll('#channels-list div, #active-dms-list div').forEach(el => {
+    el.style.background = '';
+    el.style.color = '';
+  });
 }
 
 function addTab(label, room) {
@@ -117,6 +143,9 @@ socket.on("chat-message", (m) => {
   d.id = "m" + m.id;
   const userSpan = document.createElement("b");
   userSpan.textContent = m.user;
+  if (adminList.includes(m.user)) {
+    userSpan.style.color = "orange";
+  }
 
   const textSpan = document.createElement("span");
   textSpan.textContent = ": " + m.message + " ";
@@ -169,12 +198,108 @@ socket.on("search-results", (users) => {
   users.forEach(u => {
     const d = document.createElement("div");
     d.textContent = u;
+    d.style.cursor = "pointer";
     d.onclick = () => {
-      openDM(u);
+      socket.emit("send-dm-request", u);
       document.getElementById("search-user").value = "";
       resultsDiv.innerHTML = "";
     };
     resultsDiv.appendChild(d);
+  });
+});
+
+socket.on("dm-request-success", (msg) => {
+  alert(msg);
+});
+
+socket.on("dm-request-error", (msg) => {
+  alert(msg);
+});
+
+socket.on("pending-dm-requests", (requests) => {
+  const reqList = document.getElementById("dm-requests-list");
+  if (!reqList) return;
+  reqList.innerHTML = "";
+
+  requests.forEach(req => {
+    addDMRequestToUI(req);
+  });
+});
+
+socket.on("new-dm-request", (req) => {
+  addDMRequestToUI(req);
+});
+
+function addDMRequestToUI(req) {
+  const reqList = document.getElementById("dm-requests-list");
+  if (!reqList) return;
+
+  // Check if exists
+  const existing = document.getElementById("dm-req-" + req.id);
+  if (existing) return;
+
+  const d = document.createElement("div");
+  d.id = "dm-req-" + req.id;
+  d.style.display = "flex";
+  d.style.justifyContent = "space-between";
+  d.style.alignItems = "center";
+  d.style.marginBottom = "5px";
+  d.style.fontSize = "0.9em";
+
+  const span = document.createElement("span");
+  span.textContent = req.sender;
+
+  const btnDiv = document.createElement("div");
+
+  const acceptBtn = document.createElement("button");
+  acceptBtn.textContent = "✓";
+  acceptBtn.style.padding = "2px 5px";
+  acceptBtn.style.marginRight = "5px";
+  acceptBtn.style.background = "#28a745";
+  acceptBtn.style.color = "white";
+  acceptBtn.style.border = "none";
+  acceptBtn.style.borderRadius = "3px";
+  acceptBtn.style.cursor = "pointer";
+  acceptBtn.onclick = () => {
+    socket.emit("accept-dm-request", req.id);
+    d.remove();
+  };
+
+  const rejectBtn = document.createElement("button");
+  rejectBtn.textContent = "✗";
+  rejectBtn.style.padding = "2px 5px";
+  rejectBtn.style.background = "#dc3545";
+  rejectBtn.style.color = "white";
+  rejectBtn.style.border = "none";
+  rejectBtn.style.borderRadius = "3px";
+  rejectBtn.style.cursor = "pointer";
+  rejectBtn.onclick = () => {
+    socket.emit("reject-dm-request", req.id);
+    d.remove();
+  };
+
+  btnDiv.appendChild(acceptBtn);
+  btnDiv.appendChild(rejectBtn);
+
+  d.appendChild(span);
+  d.appendChild(btnDiv);
+  reqList.appendChild(d);
+}
+
+socket.on("accepted-dms-list", (users) => {
+  const activeDms = document.getElementById("active-dms-list");
+  if (!activeDms) return;
+  activeDms.innerHTML = "";
+
+  users.forEach(u => {
+    const d = document.createElement("div");
+    d.textContent = "💬 " + u;
+    d.style.cursor = "pointer";
+    d.style.marginBottom = "5px";
+    d.onclick = () => {
+      openDM(u);
+    };
+    activeDms.appendChild(d);
   });
 });
 
@@ -213,6 +338,9 @@ function delMsg(id) {
 socket.on("load-messages", (rows) => {
   messages.innerHTML = "";
 
+  // Performance: Collect unseen message IDs for batched seen update
+  const unseenIds = [];
+
   rows.forEach(m => {
     const d = document.createElement("div");
     d.className = "message";
@@ -220,6 +348,9 @@ socket.on("load-messages", (rows) => {
 
     const userSpan = document.createElement("b");
     userSpan.textContent = m.user;
+    if (adminList.includes(m.user)) {
+      userSpan.style.color = "orange";
+    }
 
     const textSpan = document.createElement("span");
     textSpan.textContent = ": " + m.message + " ";
@@ -240,10 +371,79 @@ socket.on("load-messages", (rows) => {
     }
 
     messages.appendChild(d);
+
+    // Collect unseen messages from others
+    if (m.user !== myName && !m.seen) {
+      unseenIds.push(m.id);
+    }
   });
 
+  // Performance: Send one batched seen update instead of N individual emits
+  if (unseenIds.length > 0) {
+    socket.emit("batch-message-seen", { ids: unseenIds });
+  }
+
   messages.scrollTop = messages.scrollHeight;
-  messages.scrollTop = messages.scrollHeight;
+});
+
+// Performance: Load older messages on scroll to top
+const messagesEl = document.getElementById("messages");
+if (messagesEl) {
+  messagesEl.addEventListener("scroll", () => {
+    if (messagesEl.scrollTop === 0 && !isLoadingMore) {
+      const firstMsg = messagesEl.querySelector(".message");
+      if (firstMsg) {
+        const firstId = parseInt(firstMsg.id.replace("m", ""));
+        isLoadingMore = true;
+        socket.emit("load-more-messages", { room: currentRoom, beforeId: firstId });
+      }
+    }
+  });
+}
+
+socket.on("more-messages", (rows) => {
+  if (rows.length === 0) {
+    isLoadingMore = true; // No more messages, stop requesting
+    return;
+  }
+  isLoadingMore = false;
+
+  const prevScrollHeight = messages.scrollHeight;
+
+  rows.forEach(m => {
+    const d = document.createElement("div");
+    d.className = "message";
+    d.id = "m" + m.id;
+
+    const userSpan = document.createElement("b");
+    userSpan.textContent = m.user;
+    if (adminList.includes(m.user)) {
+      userSpan.style.color = "orange";
+    }
+
+    const textSpan = document.createElement("span");
+    textSpan.textContent = ": " + m.message + " ";
+
+    const seenSpan = document.createElement("span");
+    seenSpan.className = "seen";
+    seenSpan.textContent = m.seen ? "✓✓" : "✓";
+
+    d.appendChild(userSpan);
+    d.appendChild(textSpan);
+    d.appendChild(seenSpan);
+
+    if (m.user === myName) {
+      const delBtn = document.createElement("button");
+      delBtn.onclick = () => delMsg(m.id);
+      delBtn.textContent = "🗑️";
+      d.appendChild(delBtn);
+    }
+
+    messages.insertBefore(d, messages.firstChild);
+  });
+
+  // Maintain scroll position after prepending
+  messages.scrollTop = messages.scrollHeight - prevScrollHeight;
 });
 
 // ===============================
