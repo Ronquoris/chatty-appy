@@ -23,7 +23,7 @@ app.use(helmet({
       scriptSrc: ["'self'", "https://unpkg.com", "'unsafe-eval'", "'unsafe-inline'"], // unsafe-inline might be needed for spline
       scriptSrcElem: ["'self'", "https://unpkg.com", "'unsafe-inline'"],
       scriptSrcAttr: ["'unsafe-inline'"],
-      connectSrc: ["'self'", "https://*", "wss://*", "ws://localhost:3000", "http://localhost:3000"],
+      connectSrc: ["'self'", "https://*", "wss://*", "ws://localhost:3000", "http://localhost:3000", "ws://ronitsarkar.in.net", "http://ronitsarkar.in.net"],
       imgSrc: ["'self'", "data:", "blob:", "https://*"],
       styleSrc: ["'self'", "'unsafe-inline'", "https://fonts.googleapis.com"],
       fontSrc: ["'self'", "https://fonts.gstatic.com"],
@@ -46,7 +46,7 @@ const server = http.createServer(app);
 // Explicit CORS (Fix #13)
 const io = new Server(server, {
   cors: {
-    origin: ["http://localhost:3000", "http://127.0.0.1:3000"],
+    origin: ["http://localhost:3000", "http://127.0.0.1:3000", "http://ronitsarkar.in.net", "https://ronitsarkar.in.net"],
     methods: ["GET", "POST"]
   }
 });
