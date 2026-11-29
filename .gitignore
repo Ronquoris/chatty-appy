@@ -1,0 +1,23 @@
+# Dependencies
+node_modules/
+
+# Environment variables (never commit secrets)
+.env
+.env.*
+!.env.example
+
+# Local databases
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+
+# Build output
+dist/
+dist-ssr/
+
+# Logs and OS files
+*.log
+.DS_Store
+.vscode/
+.idea/

@@ -1,4 +1,9 @@
 require("dotenv").config();
+
+if (!process.env.ADMINS) {
+  console.error("Missing ADMINS environment variable (format: user:password,user2:password2). Copy server/.env.example to server/.env and set it.");
+  process.exit(1);
+}
 const express = require("express");
 const http = require("http");
 const { Server } = require("socket.io");
@@ -122,11 +127,7 @@ db.serialize(() => {
 
   // Create admins from .env
   const createAdmins = async () => {
-    let adminsList = process.env.ADMINS;
-    if (!adminsList) {
-      console.warn("⚠️ WARNING: No ADMINS environment variable found. Falling back to default God:Pass@123.");
-      adminsList = "God:Pass@123";
-    }
+    const adminsList = process.env.ADMINS;
 
     const adminPairs = adminsList.split(',').map(s => s.trim()).filter(Boolean);
     for (const pair of adminPairs) {
@@ -289,13 +290,13 @@ io.on("connection", (socket) => {
 
   function isAdmin(username) {
     if (!username) return false;
-    let adminsList = process.env.ADMINS || "God:Pass@123";
+    const adminsList = process.env.ADMINS;
     const adminUsernames = adminsList.split(',').map(s => s.split(':')[0].trim());
     return adminUsernames.includes(username);
   }
 
   function getAdminList() {
-    let adminsList = process.env.ADMINS || "God:Pass@123";
+    const adminsList = process.env.ADMINS;
     return adminsList.split(',').map(s => s.split(':')[0].trim());
   }
 
@@ -766,6 +767,7 @@ io.on("connection", (socket) => {
 
 });
 
-server.listen(3000, () => {
-  console.log("Server running on http://localhost:3000");
+const PORT = process.env.PORT || 3000;
+server.listen(PORT, () => {
+  console.log(`Server running on http://localhost:${PORT}`);
 });
